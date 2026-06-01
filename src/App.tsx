@@ -202,10 +202,9 @@ export default function App() {
   const sessionRef = useRef<any>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
-  const audioQueueRef = useRef<Int16Array[]>([]);
-  const isPlayingRef = useRef(false);
-
   const isConnectedRef = useRef(false);
+  const nextPlayTimeRef = useRef<number>(0);
+  const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
 
   const startSession = async () => {
     try {
@@ -220,8 +219,9 @@ export default function App() {
       await audioCtx.resume();
       audioContextRef.current = audioCtx;
       
+      // Use the highly optimized gemini-3.1-flash-live-preview model for real-time gapless voice
       const sessionPromise = ai.live.connect({
-        model: "gemini-2.5-flash-native-audio-preview-09-2025",
+        model: "gemini-3.1-flash-live-preview",
         config: {
           responseModalities: [Modality.AUDIO],
           speechConfig: {
@@ -239,16 +239,14 @@ export default function App() {
           },
           onmessage: async (message: any) => {
             console.log("Message received:", message);
+            
             // Handle Audio Output
             const parts = message.serverContent?.modelTurn?.parts || [];
             for (const part of parts) {
               if (part.inlineData) {
                 const audioData = base64ToUint8Array(part.inlineData.data);
-                const pcmData = new Int16Array(audioData.buffer);
-                audioQueueRef.current.push(pcmData);
-                if (!isPlayingRef.current) {
-                  playNextInQueue();
-                }
+                const pcmData = getInt16PCM(audioData);
+                playAudioChunk(pcmData);
               }
             }
 
@@ -257,7 +255,6 @@ export default function App() {
               setTranscript(prev => {
                 const last = prev[prev.length - 1];
                 if (last && last.role === role) {
-                  // Avoid duplicating text if it's already there
                   if (last.text.endsWith(text)) return prev;
                   return [...prev.slice(0, -1), { ...last, text: last.text + text }];
                 }
@@ -273,8 +270,15 @@ export default function App() {
             if (userText) updateTranscriptEntry('user', userText);
 
             if (message.serverContent?.interrupted) {
-              audioQueueRef.current = [];
-              isPlayingRef.current = false;
+              activeSourcesRef.current.forEach(src => {
+                try {
+                  src.stop();
+                } catch (e) {
+                  // already stopped or not started
+                }
+              });
+              activeSourcesRef.current = [];
+              nextPlayTimeRef.current = 0;
               setIsSpeaking(false);
             }
           },
@@ -302,9 +306,9 @@ export default function App() {
       
       await startMicrophone();
       
-      // Initial trigger to get the assistant to speak
+      // Use the modern "audio" streaming input API field as required by the Live API Rules
       session.sendRealtimeInput({
-        media: { data: "", mimeType: 'audio/pcm;rate=16000' }
+        audio: { data: "", mimeType: 'audio/pcm;rate=16000' }
       });
 
     } catch (err: any) {
@@ -316,7 +320,14 @@ export default function App() {
 
   const startMicrophone = async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Configure hardware echo cancellation, noise suppression, and auto gain control
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       streamRef.current = stream;
       
       if (!audioContextRef.current) return;
@@ -341,8 +352,10 @@ export default function App() {
           }
           
           const base64Data = uint8ArrayToBase64(new Uint8Array(pcmData.buffer));
+          
+          // Use the modern API "audio" envelope instead of deprecated "media"
           sessionRef.current.sendRealtimeInput({
-            media: { data: base64Data, mimeType: 'audio/pcm;rate=16000' }
+            audio: { data: base64Data, mimeType: 'audio/pcm;rate=16000' }
           });
         }
       };
@@ -380,39 +393,61 @@ export default function App() {
       sessionRef.current = null;
     }
 
+    // Stop and clear all scheduled Web Audio nodes
+    activeSourcesRef.current.forEach(src => {
+      try {
+        src.stop();
+      } catch (e) {
+        // already stopped
+      }
+    });
+    activeSourcesRef.current = [];
+    nextPlayTimeRef.current = 0;
+
     if (audioContextRef.current) {
       audioContextRef.current.close();
       audioContextRef.current = null;
     }
-
-    audioQueueRef.current = [];
-    isPlayingRef.current = false;
   };
 
-  const playNextInQueue = async () => {
-    if (audioQueueRef.current.length === 0 || !audioContextRef.current) {
-      isPlayingRef.current = false;
-      setIsSpeaking(false);
-      return;
-    }
+  // Gapless sequential playback scheduler using target sampleRate 24000
+  const playAudioChunk = (pcmData: Int16Array) => {
+    if (!audioContextRef.current) return;
+    const audioCtx = audioContextRef.current;
 
-    isPlayingRef.current = true;
-    setIsSpeaking(true);
-    const pcmData = audioQueueRef.current.shift()!;
-    
-    const audioBuffer = audioContextRef.current.createBuffer(1, pcmData.length, 16000);
+    // Use exact native 24000Hz mono output rate of gemini-3.1-flash-live-preview
+    const sampleRate = 24000;
+    const audioBuffer = audioCtx.createBuffer(1, pcmData.length, sampleRate);
     const channelData = audioBuffer.getChannelData(0);
     for (let i = 0; i < pcmData.length; i++) {
-      channelData[i] = pcmData[i] / 0x7FFF;
+      channelData[i] = pcmData[i] / 32768.0;
     }
 
-    const source = audioContextRef.current.createBufferSource();
+    const source = audioCtx.createBufferSource();
     source.buffer = audioBuffer;
-    source.connect(audioContextRef.current.destination);
+    source.connect(audioCtx.destination);
+
+    // Filter finished nodes to prevent unbounded memory growth
+    activeSourcesRef.current.push(source);
     source.onended = () => {
-      playNextInQueue();
+      activeSourcesRef.current = activeSourcesRef.current.filter(s => s !== source);
+      if (activeSourcesRef.current.length === 0) {
+        setIsSpeaking(false);
+      }
     };
-    source.start();
+
+    // Continuous timeline scheduling
+    const currentTime = audioCtx.currentTime;
+    let startTime = nextPlayTimeRef.current;
+
+    // Direct offset lookahead buffer (50ms) to bypass network/main thread jitter
+    if (startTime < currentTime) {
+      startTime = currentTime + 0.05;
+    }
+
+    source.start(startTime);
+    nextPlayTimeRef.current = startTime + audioBuffer.duration;
+    setIsSpeaking(true);
   };
 
   const base64ToUint8Array = (base64: string) => {
@@ -423,6 +458,18 @@ export default function App() {
       bytes[i] = binaryString.charCodeAt(i);
     }
     return bytes;
+  };
+
+  // Safe boundary aligned PCM Int16 decoder
+  const getInt16PCM = (uint8Array: Uint8Array): Int16Array => {
+    const byteOffset = uint8Array.byteOffset;
+    const byteLength = uint8Array.byteLength;
+    if (byteOffset % 2 === 0) {
+      return new Int16Array(uint8Array.buffer, byteOffset, byteLength / 2);
+    }
+    const alignedBuffer = new ArrayBuffer(byteLength);
+    new Uint8Array(alignedBuffer).set(uint8Array);
+    return new Int16Array(alignedBuffer);
   };
 
   const uint8ArrayToBase64 = (bytes: Uint8Array) => {
