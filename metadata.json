@@ -1,0 +1,7 @@
+{
+  "name": "Zoé's Assistant",
+  "description": "A bilingual conversational voice assistant for Zoé Bouton, powered by Gemini Live API.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
